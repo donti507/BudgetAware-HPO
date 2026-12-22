@@ -2,16 +2,16 @@
 """
 HPO Research: Parallelism-Aware Hyperparameter Optimization at HPC Scale
 ResNet/EfficientNet on CIFAR-10/100 using Optuna
-Grant: pl0844-01 | Eagle Cluster, PCSS Poznan
+Grant: pl0844-03 | Eagle Cluster, PCSS Poznan
 Author: yad123
 
-VERSION 2 CHANGES:
-- Fixed SQLite race condition for parallel workers
-- Added CIFAR-100 support
-- Added CMA-ES sampler
-- Added GPU hours tracking (budget-aware metric)
-- Added parallelism degree logging
-- Added retry mechanism for storage conflicts
+VERSION 3 — experiment-validity fixes (see FIX n comments):
+  1 test split is never loaded; validation is a fixed 5000-image slice of train
+  2 sampler and pruner are independent axes, so the 2x2 can actually be run
+  3 the "hyperband" sampler (which was TPE) is gone
+  4 --seed is the replicate axis; workers derive distinct streams from it
+  5 every record carries t_start/t_end/node so ACTUAL concurrency is recoverable
+  9 pruned trials are recorded too, so GPU-hour accounting is complete
 """
 
 import os
@@ -28,7 +28,7 @@ import torch.nn as nn
 import torch.optim as optim
 import torchvision
 import torchvision.transforms as transforms
-from torch.utils.data import DataLoader, random_split
+from torch.utils.data import DataLoader, Subset
 
 import optuna
 from optuna.trial import Trial
@@ -40,15 +40,27 @@ logging.basicConfig(
     handlers=[logging.StreamHandler(sys.stdout)],
 )
 logger = logging.getLogger(__name__)
+
+# Fixed for the whole study programme. Changing it invalidates every
+# cross-method comparison, so it is a module constant, not a CLI flag.
+SPLIT_SEED = 12345
 optuna.logging.set_verbosity(optuna.logging.WARNING)
 
 
 # ── Argument parsing 
 def parse_args():
     parser = argparse.ArgumentParser(description="HPO on CIFAR-10/100")
+    # FIX 2/3: sampler and pruner are now independent axes. The old
+    # "hyperband" value was TPESampler + HyperbandPruner, i.e. a pruner
+    # wearing a sampler's name. It is gone; ask for it explicitly.
     parser.add_argument("--sampler", type=str, default="random",
-                        choices=["random", "tpe", "hyperband", "cmaes"],
-                        help="HPO sampler: random | tpe | hyperband | cmaes")
+                        choices=["random", "tpe", "cmaes"],
+                        help="Sampler axis: random | tpe | cmaes")
+    parser.add_argument("--pruner", type=str, default="none",
+                        choices=["none", "asha", "median", "hyperband"],
+                        help="Pruner axis: none | asha | median | hyperband")
+    parser.add_argument("--seed", type=int, default=0,
+                        help="Replicate seed. Independent runs differ ONLY here.")
     parser.add_argument("--n-trials", type=int, default=2,
                         help="Number of Optuna trials per worker")
     parser.add_argument("--storage", type=str, default=None,
@@ -96,16 +108,23 @@ def get_dataloaders(data_dir, batch_size, num_workers, dataset="cifar10"):
                     if dataset == "cifar10"
                     else torchvision.datasets.CIFAR100)
 
+    # FIX 1: the CIFAR *test* split is never loaded here. Validation comes from
+    # a held-out slice of the training split. The slice is fixed by SPLIT_SEED,
+    # which is deliberately independent of the trial/replicate seed, so every
+    # method at every W is scored on exactly the same 5000 images.
     full_train = DatasetClass(root=data_dir, train=True,
-                              download=True, transform=train_transform)
-    val_set    = DatasetClass(root=data_dir, train=False,
-                              download=True, transform=val_transform)
+                              download=False, transform=train_transform)
+    full_eval  = DatasetClass(root=data_dir, train=True,
+                              download=False, transform=val_transform)
 
     n_val = 5000
-    train_set, _ = random_split(
-        full_train, [len(full_train) - n_val, n_val],
-        generator=torch.Generator().manual_seed(42)
-    )
+    perm = torch.randperm(len(full_train),
+                          generator=torch.Generator().manual_seed(SPLIT_SEED))
+    train_idx = perm[:-n_val].tolist()
+    val_idx   = perm[-n_val:].tolist()
+
+    train_set = Subset(full_train, train_idx)   # augmented
+    val_set   = Subset(full_eval,  val_idx)     # not augmented
 
     train_loader = DataLoader(train_set, batch_size=batch_size, shuffle=True,
                               num_workers=num_workers, pin_memory=True,
@@ -143,6 +162,62 @@ def build_model(model_name, dropout, num_classes=10):
     else:
         raise ValueError(f"Unknown model: {model_name}")
     return m
+
+
+def _write_trial_record(args, trial, best_val_acc, last_val_acc,
+                        gpu_start, accuracy_at_epoch, state):
+    """One JSON per trial, written for COMPLETE and PRUNED alike.
+
+    FIX 5: `--parallel-workers` is only what we *asked* for. What actually ran
+    concurrently is recovered afterwards by interval-overlap on
+    (t_start_unix, t_end_unix) across every record of a study, so those two
+    fields and the host identity are mandatory, not decorative.
+    """
+    t_end = time.time()
+    out = Path(args.output_dir)
+    out.mkdir(parents=True, exist_ok=True)
+
+    thresholds = {}
+    for thresh in (0.80, 0.85, 0.90, 0.93):
+        for ep, data in sorted(accuracy_at_epoch.items()):
+            if data["val_acc"] >= thresh:
+                thresholds[f"gpu_h_to_{int(thresh*100)}pct"] = data["gpu_hours"]
+                break
+
+    meta = {
+        "schema":            2,
+        "state":             state,
+        "trial_number":      trial.number,
+        "params":            trial.params,
+        "best_val_acc":      best_val_acc,
+        "last_val_acc":      last_val_acc,
+        "epochs_run":        len(accuracy_at_epoch),
+        "total_gpu_hours":   (t_end - gpu_start) / 3600,
+        "t_start_unix":      gpu_start,
+        "t_end_unix":        t_end,
+        "sampler":           args.sampler,
+        "pruner":            args.pruner,
+        "replicate_seed":    args.seed,
+        "split_seed":        SPLIT_SEED,
+        "requested_workers": args.parallel_workers,
+        "slurm_task":        args.trial_id,
+        "slurm_job_id":      os.environ.get("SLURM_ARRAY_JOB_ID")
+                             or os.environ.get("SLURM_JOB_ID"),
+        "slurm_task_count":  os.environ.get("SLURM_ARRAY_TASK_COUNT"),
+        "node":              os.environ.get("SLURMD_NODENAME"),
+        "gpu":               (torch.cuda.get_device_name(0)
+                              if torch.cuda.is_available() else None),
+        "dataset":           args.dataset,
+        "accuracy_thresholds": thresholds,
+        "accuracy_curve":    {str(k): v for k, v in accuracy_at_epoch.items()},
+    }
+    fname = out / (f"trial_{trial.number:05d}"
+                   f"_task{args.trial_id or 0:04d}_{state.lower()}.json")
+    tmp = fname.with_suffix(".json.tmp")
+    with open(tmp, "w") as f:
+        json.dump(meta, f, indent=2)
+    tmp.replace(fname)          # atomic: no half-written files under 40 workers
+
 
 
 # ── Trial objective 
@@ -230,46 +305,22 @@ def make_objective(args):
 
             trial.report(val_acc, epoch)
             if trial.should_prune():
+                # FIX 9: a pruned trial still burned GPU time. Record it before
+                # unwinding, or GPU-hour accounting under-counts and pruning
+                # arms look cheaper than they are.
+                _write_trial_record(args, trial, best_val_acc, val_acc,
+                                    gpu_start, accuracy_at_epoch,
+                                    state="PRUNED")
                 raise optuna.exceptions.TrialPruned()
 
             logger.info(f"Trial {trial.number} | Epoch {epoch+1}/{args.epochs} "
                         f"| val_acc={val_acc:.4f} | best={best_val_acc:.4f} "
                         f"| gpu_h={elapsed_gpu_hours:.3f}")
 
-        # ── Final GPU hours
-        total_gpu_hours = (time.time() - gpu_start) / 3600
-
-        # ── Save trial metadata
-        out = Path(args.output_dir)
-        out.mkdir(parents=True, exist_ok=True)
-
-        # Find accuracy thresholds (budget-aware metrics)
-        thresholds = {}
-        for thresh in [0.80, 0.85, 0.90, 0.93]:
-            for ep, data in accuracy_at_epoch.items():
-                if data["val_acc"] >= thresh:
-                    thresholds[f"gpu_h_to_{int(thresh*100)}pct"] = data["gpu_hours"]
-                    break
-
-        meta = {
-            "trial_number":     trial.number,
-            "params":           trial.params,
-            "best_val_acc":     best_val_acc,
-            "total_gpu_hours":  total_gpu_hours,
-            "slurm_task":       args.trial_id,
-            "parallel_workers": args.parallel_workers,
-            "sampler":          args.sampler,
-            "dataset":          args.dataset,
-            "device":           str(device),
-            "accuracy_thresholds": thresholds,
-            "accuracy_curve":   {str(k): v for k, v in accuracy_at_epoch.items()},
-        }
-        fname = out / f"trial_{trial.number:05d}_task{args.trial_id or 0:04d}.json"
-        with open(fname, "w") as f:
-            json.dump(meta, f, indent=2)
-
-        logger.info(f"Trial {trial.number} done | "
-                    f"best={best_val_acc:.4f} | gpu_h={total_gpu_hours:.3f}")
+        _write_trial_record(args, trial, best_val_acc, val_acc,
+                            gpu_start, accuracy_at_epoch, state="COMPLETE")
+        logger.info(f"Trial {trial.number} done | best={best_val_acc:.4f} "
+                    f"| gpu_h={(time.time()-gpu_start)/3600:.3f}")
         return best_val_acc
 
     return objective
@@ -313,46 +364,53 @@ def main():
         logger.info(f"Worker stagger delay: {stagger:.1f}s")
         time.sleep(stagger)
 
-    logger.info(f"Starting HPO | sampler={args.sampler} | "
+    logger.info(f"Starting HPO | sampler={args.sampler} x {args.pruner} | "
                 f"dataset={args.dataset} | trials={args.n_trials} | "
                 f"task={args.trial_id} | parallel_workers={args.parallel_workers}")
 
     Path(args.output_dir).mkdir(parents=True, exist_ok=True)
 
-    # ── Sampler & pruner 
-    if args.sampler == "random":
-        sampler = optuna.samplers.RandomSampler(
-            seed=42 + (args.trial_id or 0)
-        )
-        pruner  = optuna.pruners.NopPruner()
-        logger.info("Sampler: RandomSampler")
+    # FIX 4: seed discipline.
+    #   - the replicate seed (--seed) is the ONLY thing that differs between
+    #     independent repeats of the same experimental cell;
+    #   - workers inside one study must not propose identical points, so each
+    #     derives its own stream from the replicate seed.
+    worker = args.trial_id or 0
+    sampler_seed = args.seed * 100003 + worker
 
+    if args.sampler == "random":
+        sampler = optuna.samplers.RandomSampler(seed=sampler_seed)
     elif args.sampler == "tpe":
         sampler = optuna.samplers.TPESampler(
-            n_startup_trials=10,
-            multivariate=True,
-            seed=42,
-            constant_liar=True,   # KEY: designed for parallel workers!
+            n_startup_trials=10, multivariate=True,
+            seed=sampler_seed, constant_liar=True,
         )
-        pruner  = optuna.pruners.MedianPruner(n_startup_trials=5,
-                                              n_warmup_steps=5)
-        logger.info("Sampler: TPE (constant_liar=True for parallel workers)")
-
-    elif args.sampler == "hyperband":
-        sampler = optuna.samplers.TPESampler(seed=42, constant_liar=True)
-        pruner  = optuna.pruners.HyperbandPruner(
-            min_resource=3, max_resource=args.epochs, reduction_factor=3
-        )
-        logger.info("Sampler: TPE + HyperbandPruner")
-
     elif args.sampler == "cmaes":
+        # NOTE: the space holds categoricals and one conditional (momentum,
+        # SGD only); CmaEsSampler delegates those to an independent sampler.
+        # This arm failed 260/260 in April and stays off the critical path
+        # until that is diagnosed.
         sampler = optuna.samplers.CmaEsSampler(
-            seed=42,
-            restart_strategy="ipop",
-        )
-        pruner  = optuna.pruners.MedianPruner(n_startup_trials=5,
-                                              n_warmup_steps=5)
-        logger.info("Sampler: CMA-ES")
+            seed=sampler_seed, restart_strategy="ipop")
+    else:
+        raise ValueError(args.sampler)
+
+    if args.pruner == "none":
+        pruner = optuna.pruners.NopPruner()
+    elif args.pruner == "asha":
+        pruner = optuna.pruners.SuccessiveHalvingPruner(
+            min_resource=3, reduction_factor=3)
+    elif args.pruner == "median":
+        pruner = optuna.pruners.MedianPruner(n_startup_trials=5,
+                                             n_warmup_steps=5)
+    elif args.pruner == "hyperband":
+        pruner = optuna.pruners.HyperbandPruner(
+            min_resource=3, max_resource=args.epochs, reduction_factor=3)
+    else:
+        raise ValueError(args.pruner)
+
+    logger.info(f"Arm: sampler={args.sampler} x pruner={args.pruner} | "
+                f"replicate_seed={args.seed} | sampler_seed={sampler_seed}")
 
     # ── Create study 
     study = create_study_with_retry(
@@ -386,6 +444,8 @@ def main():
 
     summary = {
         "sampler":            args.sampler,
+        "pruner":             args.pruner,
+        "replicate_seed":     args.seed,
         "dataset":            args.dataset,
         "parallel_workers":   args.parallel_workers,
         "n_trials_completed": len(completed),
@@ -395,7 +455,8 @@ def main():
         "slurm_task":         args.trial_id,
     }
     out_path = (Path(args.output_dir) /
-                f"summary_{args.sampler}_{args.trial_id or 0:04d}.json")
+                f"summary_{args.sampler}_{args.pruner}_s{args.seed}"
+                f"_{args.trial_id or 0:04d}.json")
     with open(out_path, "w") as f:
         json.dump(summary, f, indent=2)
     logger.info(f"Summary → {out_path}")
