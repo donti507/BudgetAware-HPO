@@ -61,6 +61,10 @@ def parse_args():
                         help="Pruner axis: none | asha | median | hyperband")
     parser.add_argument("--seed", type=int, default=0,
                         help="Replicate seed. Independent runs differ ONLY here.")
+    parser.add_argument("--smoke", type=int, default=0,
+                        help="Smoke test: cap train to N images, val to N//5, "
+                             "so the whole pipeline runs on a CPU in minutes. "
+                             "0 = off (full data). NEVER use for real results.")
     parser.add_argument("--n-trials", type=int, default=2,
                         help="Number of Optuna trials per worker")
     parser.add_argument("--storage", type=str, default=None,
@@ -82,7 +86,8 @@ def parse_args():
 
 
 # ── Data
-def get_dataloaders(data_dir, batch_size, num_workers, dataset="cifar10"):
+def get_dataloaders(data_dir, batch_size, num_workers, dataset="cifar10",
+                    smoke=0):
     num_classes = 10 if dataset == "cifar10" else 100
 
     if dataset == "cifar10":
@@ -123,15 +128,22 @@ def get_dataloaders(data_dir, batch_size, num_workers, dataset="cifar10"):
     train_idx = perm[:-n_val].tolist()
     val_idx   = perm[-n_val:].tolist()
 
+    if smoke:
+        # Smoke mode keeps the FRONT of each index list, so the subset is still
+        # drawn from the same fixed split and still never touches the test set.
+        train_idx = train_idx[:smoke]
+        val_idx   = val_idx[:max(1, smoke // 5)]
+
     train_set = Subset(full_train, train_idx)   # augmented
     val_set   = Subset(full_eval,  val_idx)     # not augmented
 
+    pw = num_workers > 0          # persistent_workers is invalid at 0
     train_loader = DataLoader(train_set, batch_size=batch_size, shuffle=True,
-                              num_workers=num_workers, pin_memory=True,
-                              persistent_workers=True)
+                              num_workers=num_workers, pin_memory=pw,
+                              persistent_workers=pw)
     val_loader   = DataLoader(val_set, batch_size=256, shuffle=False,
-                              num_workers=num_workers, pin_memory=True,
-                              persistent_workers=True)
+                              num_workers=num_workers, pin_memory=pw,
+                              persistent_workers=pw)
     return train_loader, val_loader, num_classes
 
 
@@ -199,6 +211,7 @@ def _write_trial_record(args, trial, best_val_acc, last_val_acc,
         "pruner":            args.pruner,
         "replicate_seed":    args.seed,
         "split_seed":        SPLIT_SEED,
+        "smoke":             args.smoke,
         "requested_workers": args.parallel_workers,
         "slurm_task":        args.trial_id,
         "slurm_job_id":      os.environ.get("SLURM_ARRAY_JOB_ID")
@@ -244,7 +257,8 @@ def make_objective(args):
 
         # ── Build model & data
         train_loader, val_loader, num_classes = get_dataloaders(
-            args.data_dir, batch_size, args.num_workers, args.dataset
+            args.data_dir, batch_size, args.num_workers, args.dataset,
+            smoke=args.smoke
         )
         model     = build_model(model_name, dropout, num_classes).to(device)
         criterion = nn.CrossEntropyLoss(label_smoothing=0.1)
