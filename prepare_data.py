@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""FIX 8: download CIFAR once, before any array job starts.
+"""Download CIFAR once, before any worker job starts.
 
-Forty workers calling download=True against one data directory race on the
-same tar and the same extraction path. Run this once per cluster filesystem,
-then every job asserts the data is present and never downloads.
+W workers calling download=True against one data directory race on the same
+tar and extraction path. Run this once per cluster filesystem; jobs then
+assert the data is present and never download.
 
-    python prepare_data.py --data-dir /mnt/.../hpo/data
+    python prepare_data.py --data-dir /mnt/storage_6/project_data/pl0844-03/hpo/data
 """
 import argparse
 import torchvision

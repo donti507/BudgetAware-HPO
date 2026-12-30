@@ -5,13 +5,10 @@ ResNet/EfficientNet on CIFAR-10/100 using Optuna
 Grant: pl0844-03 | Eagle Cluster, PCSS Poznan
 Author: yad123
 
-VERSION 3 — experiment-validity fixes (see FIX n comments):
-  1 test split is never loaded; validation is a fixed 5000-image slice of train
-  2 sampler and pruner are independent axes, so the 2x2 can actually be run
-  3 the "hyperband" sampler (which was TPE) is gone
-  4 --seed is the replicate axis; workers derive distinct streams from it
-  5 every record carries t_start/t_end/node so ACTUAL concurrency is recoverable
-  9 pruned trials are recorded too, so GPU-hour accounting is complete
+Validation uses a held-out slice of the training split, never the CIFAR test
+split. Sampler and pruner are independent arguments. Replicates differ only in
+--seed. Every trial record carries timestamps and node identity so experienced
+concurrency can be reconstructed afterwards; see concurrency.py.
 """
 
 import os
@@ -44,15 +41,19 @@ logger = logging.getLogger(__name__)
 # Fixed for the whole study programme. Changing it invalidates every
 # cross-method comparison, so it is a module constant, not a CLI flag.
 SPLIT_SEED = 12345
+
+# sacct bills from process launch, but gpu_start is set inside the objective,
+# after imports, CUDA init and the first data load. That gap measured ~29 s per
+# trial on 2026-12-30 and made the records under-report the grant draw by 13%.
+PROC_START = time.time()
 optuna.logging.set_verbosity(optuna.logging.WARNING)
 
 
 # ── Argument parsing 
 def parse_args():
     parser = argparse.ArgumentParser(description="HPO on CIFAR-10/100")
-    # FIX 2/3: sampler and pruner are now independent axes. The old
-    # "hyperband" value was TPESampler + HyperbandPruner, i.e. a pruner
-    # wearing a sampler's name. It is gone; ask for it explicitly.
+    # Sampler and pruner are separate axes. "hyperband" is not a sampler and
+    # is not accepted as one; ask for --pruner hyperband.
     parser.add_argument("--sampler", type=str, default="random",
                         choices=["random", "tpe", "cmaes"],
                         help="Sampler axis: random | tpe | cmaes")
@@ -113,10 +114,9 @@ def get_dataloaders(data_dir, batch_size, num_workers, dataset="cifar10",
                     if dataset == "cifar10"
                     else torchvision.datasets.CIFAR100)
 
-    # FIX 1: the CIFAR *test* split is never loaded here. Validation comes from
-    # a held-out slice of the training split. The slice is fixed by SPLIT_SEED,
-    # which is deliberately independent of the trial/replicate seed, so every
-    # method at every W is scored on exactly the same 5000 images.
+    # The test split is never loaded. Validation is a held-out slice of train,
+    # fixed by SPLIT_SEED rather than the replicate seed, so every method at
+    # every W is scored on the same 5000 images.
     full_train = DatasetClass(root=data_dir, train=True,
                               download=False, transform=train_transform)
     full_eval  = DatasetClass(root=data_dir, train=True,
@@ -129,8 +129,8 @@ def get_dataloaders(data_dir, batch_size, num_workers, dataset="cifar10",
     val_idx   = perm[-n_val:].tolist()
 
     if smoke:
-        # Smoke mode keeps the FRONT of each index list, so the subset is still
-        # drawn from the same fixed split and still never touches the test set.
+        # Front of each index list, so the subset stays inside the same fixed
+        # split and still never touches the test set.
         train_idx = train_idx[:smoke]
         val_idx   = val_idx[:max(1, smoke // 5)]
 
@@ -180,10 +180,10 @@ def _write_trial_record(args, trial, best_val_acc, last_val_acc,
                         gpu_start, accuracy_at_epoch, state):
     """One JSON per trial, written for COMPLETE and PRUNED alike.
 
-    FIX 5: `--parallel-workers` is only what we *asked* for. What actually ran
-    concurrently is recovered afterwards by interval-overlap on
-    (t_start_unix, t_end_unix) across every record of a study, so those two
-    fields and the host identity are mandatory, not decorative.
+    `--parallel-workers` records what was requested. What actually ran
+    concurrently is recovered afterwards by interval overlap on
+    (t_start_unix, t_end_unix) across a study's records, so those fields and
+    the host identity are required, not optional.
     """
     t_end = time.time()
     out = Path(args.output_dir)
@@ -206,6 +206,8 @@ def _write_trial_record(args, trial, best_val_acc, last_val_acc,
         "epochs_run":        len(accuracy_at_epoch),
         "total_gpu_hours":   (t_end - gpu_start) / 3600,
         "t_start_unix":      gpu_start,
+        "t_proc_start_unix": PROC_START,
+        "startup_overhead_s": gpu_start - PROC_START,
         "t_end_unix":        t_end,
         "sampler":           args.sampler,
         "pruner":            args.pruner,
@@ -319,9 +321,8 @@ def make_objective(args):
 
             trial.report(val_acc, epoch)
             if trial.should_prune():
-                # FIX 9: a pruned trial still burned GPU time. Record it before
-                # unwinding, or GPU-hour accounting under-counts and pruning
-                # arms look cheaper than they are.
+                # A pruned trial still consumed GPU time. Record it before
+                # unwinding, or pruning arms look cheaper than they are.
                 _write_trial_record(args, trial, best_val_acc, val_acc,
                                     gpu_start, accuracy_at_epoch,
                                     state="PRUNED")
@@ -384,11 +385,9 @@ def main():
 
     Path(args.output_dir).mkdir(parents=True, exist_ok=True)
 
-    # FIX 4: seed discipline.
-    #   - the replicate seed (--seed) is the ONLY thing that differs between
-    #     independent repeats of the same experimental cell;
-    #   - workers inside one study must not propose identical points, so each
-    #     derives its own stream from the replicate seed.
+    # --seed is the only difference between repeats of the same cell. Workers
+    # within a study must not propose identical points, so each derives its own
+    # stream from it.
     worker = args.trial_id or 0
     sampler_seed = args.seed * 100003 + worker
 

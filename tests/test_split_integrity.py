@@ -11,7 +11,7 @@ SRC = pathlib.Path(__file__).resolve().parents[1] / "train.py"
 
 
 def test_test_split_is_never_loaded():
-    """FIX 1. No call site may pass train=False to a CIFAR constructor.
+    """No call site may pass train=False to a CIFAR constructor.
 
     The April code used the CIFAR *test* split as its validation set, so every
     reported accuracy was a test-set number selected on.
@@ -30,7 +30,7 @@ def test_test_split_is_never_loaded():
 
 
 def test_no_download_at_trial_time():
-    """FIX 8. download=True anywhere in train.py is a 40-worker race."""
+    """download=True anywhere in train.py is a race between W workers."""
     tree = ast.parse(SRC.read_text())
     offenders = [
         node.lineno
@@ -45,7 +45,7 @@ def test_no_download_at_trial_time():
 
 
 def test_validation_split_is_identical_across_replicates():
-    """FIX 1/4. The val slice is pinned to SPLIT_SEED, not the replicate seed.
+    """The validation slice is pinned to SPLIT_SEED, not the replicate seed.
 
     If it moved with --seed, two replicates of one cell would be scored on
     different images and their variance would be meaningless.
@@ -72,7 +72,7 @@ def test_validation_split_is_identical_across_replicates():
 
 
 def test_sampler_and_pruner_are_independent_axes():
-    """FIX 2/3. Both flags exist and 'hyperband' is no longer a sampler."""
+    """Sampler and pruner are separate flags; 'hyperband' is not a sampler."""
     text = SRC.read_text()
     assert '"--pruner"' in text
     assert '"--seed"' in text
@@ -89,3 +89,40 @@ def test_sampler_and_pruner_are_independent_axes():
                     "'hyperband' is a pruner, not a sampler")
                 return
     raise AssertionError("--sampler argument not found")
+
+
+SLURM = pathlib.Path(__file__).resolve().parents[1] / "hpo_v2.slurm"
+
+
+def test_job_is_one_allocation_not_an_array():
+    """A job array cannot set W.
+
+    On 2026-12-30 three cells submitted as --array=1-5%5 produced experienced
+    concurrencies of 2.12, 1.79 and 1.00 against a requested W of 5. `%N` is a
+    ceiling on concurrency, never a floor. Only a single allocation of W tasks
+    makes SLURM start all W workers together.
+    """
+    text = SLURM.read_text()
+    live = [l for l in text.splitlines() if not l.lstrip().startswith("#")]
+    body = "\n".join(live)
+    assert "SLURM_ARRAY_TASK_ID" not in body, "still keyed on array task id"
+    assert "SLURM_ARRAY_TASK_COUNT" not in body, "guard still checks the array"
+    assert "SLURM_NTASKS" in body, "no allocation-size guard"
+    assert "SLURM_PROCID" in body, "worker id must come from SLURM_PROCID"
+    assert "srun" in body, "workers must be launched by srun in one allocation"
+
+
+def test_slurm_sets_no_expandable_sbatch_directive():
+    """sbatch reads #SBATCH before the shell runs, so a $VAR there never
+    expands. That is how --array=1-${N_WORKERS} was silently lost."""
+    bad = [l for l in SLURM.read_text().splitlines()
+           if l.startswith("#SBATCH") and "$" in l]
+    assert not bad, f"#SBATCH lines containing a shell variable: {bad}"
+
+
+def test_records_carry_process_start():
+    """gpu_start misses import and CUDA-init time; sacct does not."""
+    text = SRC.read_text()
+    assert "PROC_START" in text
+    assert '"t_proc_start_unix"' in text
+    assert '"startup_overhead_s"' in text
